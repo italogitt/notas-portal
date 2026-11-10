@@ -1,0 +1,38 @@
+{
+  "407511": {
+    "disciplina": "Profissão: Competências e Habilidades",
+    "avaliacoes": {
+      "1 - Cadastro de Avaliações": "2,5",
+      "2 - Nota Referenciada Portaria 015/2016": "2,5",
+      "3 - Segunda Oportunidade": "0,0",
+      "4 - Nota Final": "2,5"
+    }
+  },
+  "407729": {
+    "disciplina": "Estatística e Probabilidade",
+    "avaliacoes": {
+      "1 - Cadastro de Avaliações": "2,6",
+      "2 - Nota Referenciada Portaria 015/2016": "2,6",
+      "3 - Segunda Oportunidade": "0,0",
+      "4 - Nota Final": "2,6"
+    }
+  },
+  "407730": {
+    "disciplina": "Algoritmos e Estruturas de Dados",
+    "avaliacoes": {
+      "1 - Cadastro de Avaliações": "3,3",
+      "2 - Nota Referenciada Portaria 015/2016": "3,5",
+      "3 - Segunda Oportunidade": "0,0",
+      "4 - Nota Final": "3,5"
+    }
+  },
+  "407757": {
+    "disciplina": "Interface Humano-Computador",
+    "avaliacoes": {
+      "1 - Cadastro de Avaliações": "2,9",
+      "2 - Nota Referenciada Portaria 015/2016": "2,9",
+      "3 - Segunda Oportunidade": "0,0",
+      "4 - Nota Final": "2,9"
+    }
+  }
+}
