@@ -1,12 +1,71 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const ARQUIVO_ESTADO = join(import.meta.dirname, "estado.json");
-
-const BASE_URL = "https://portalacademico.ubec.edu.br/FrameHTML/RM/API";
+// PORTAL_BASE_URL e PASTA_DADOS são opcionais: servem para testes ou para
+// guardar os arquivos de estado em outra pasta (ex.: numa VPS).
+const BASE_URL =
+  process.env.PORTAL_BASE_URL ??
+  "https://portalacademico.ubec.edu.br/FrameHTML/RM/API";
+const PASTA_DADOS = process.env.PASTA_DADOS ?? import.meta.dirname;
+const ARQUIVO_ESTADO = join(PASTA_DADOS, "estado.json");
+const ARQUIVO_FALHA = join(PASTA_DADOS, "falha.json");
 const TIMEOUT = 15000;
 
+// Erro "conhecido": algo que o monitor detectou e sabe descrever.
+class FalhaMonitor extends Error {
+  constructor(tipo, mensagem) {
+    super(mensagem);
+    this.tipo = tipo;
+  }
+}
+
+// Erro ao falar com o próprio Discord: só pode ser registrado no terminal.
+class FalhaDiscord extends Error {}
+
+const DICAS = {
+  "login recusado": "Confira se a senha do portal mudou ou expirou.",
+  "configuração incompleta": "Confira o arquivo .env.",
+  "portal fora do ar": "Pode ser instabilidade do portal ou da internet.",
+  "tempo esgotado": "Pode ser instabilidade do portal ou da internet.",
+  "resposta não é JSON": "O portal pode ter mudado ou estar em manutenção.",
+  "formato inesperado": "O portal pode ter mudado; o script talvez precise de ajuste.",
+  "sem períodos": "Pode ser período de férias ou mudança no portal.",
+  "sem notas": "Pode ser início de semestre ou mudança no portal.",
+};
+
+let etapaAtual = "0. Configuração";
+let token = null;
 const cookies = new Map();
+
+// ---------- Segurança: esconder dados sensíveis das mensagens ----------
+
+function ocultarSegredos(texto) {
+  const segredos = [
+    process.env.PORTAL_PASSWORD,
+    process.env.PORTAL_USER,
+    process.env.DISCORD_WEBHOOK_URL,
+    token,
+    ...cookies.values(),
+  ];
+
+  if (token) {
+    try {
+      segredos.push(decodeURIComponent(token));
+    } catch {}
+  }
+
+  let resultado = String(texto);
+
+  for (const segredo of segredos) {
+    if (segredo && segredo.length >= 4) {
+      resultado = resultado.replaceAll(segredo, "[oculto]");
+    }
+  }
+
+  return resultado;
+}
+
+// ---------- Comunicação com o portal ----------
 
 function guardarCookies(response) {
   for (const cookie of response.headers.getSetCookie()) {
@@ -22,112 +81,269 @@ function montarCookieHeader() {
   return [...cookies].map(([nome, valor]) => `${nome}=${valor}`).join("; ");
 }
 
-// Passo 1: login
-const loginResponse = await fetch(`${BASE_URL}/TOTVSEducacional/Login`, {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({
-    user: process.env.PORTAL_USER,
-    password: process.env.PORTAL_PASSWORD,
-    alias: "CorporeRM",
-  }),
-  signal: AbortSignal.timeout(TIMEOUT),
-});
+// Faz a chamada e já lê o corpo; transforma falhas de rede em FalhaMonitor.
+async function requisitar(caminho, opcoes = {}) {
+  const headers = { ...opcoes.headers };
 
-const loginBody = await loginResponse.json();
-const token = loginBody.data?.value;
+  if (cookies.size > 0) {
+    headers.Cookie = montarCookieHeader();
+  }
 
-console.log("Status do login:", loginResponse.status);
+  try {
+    const response = await fetch(`${BASE_URL}${caminho}`, {
+      ...opcoes,
+      headers,
+      signal: AbortSignal.timeout(TIMEOUT),
+    });
+    guardarCookies(response);
+    const texto = await response.text();
+    return { status: response.status, ok: response.ok, texto };
+  } catch (erro) {
+    if (erro.name === "TimeoutError") {
+      throw new FalhaMonitor(
+        "tempo esgotado",
+        `O portal não respondeu em ${TIMEOUT / 1000} segundos.`,
+      );
+    }
 
-if (!token) {
-  console.error("O login não devolveu token. Mensagens:", loginBody.messages);
-  process.exit(1);
+    throw new FalhaMonitor(
+      "portal fora do ar",
+      `Não foi possível conectar ao portal (${erro.cause?.code ?? erro.message}).`,
+    );
+  }
 }
 
-guardarCookies(loginResponse);
-
-// Passo 2: completar a entrada no portal
-const autoLoginResponse = await fetch(
-  `${BASE_URL}/user/AutoLoginPortal?key=${token}`,
-  {
-    headers: { Cookie: montarCookieHeader() },
-    signal: AbortSignal.timeout(TIMEOUT),
-  },
-);
-
-guardarCookies(autoLoginResponse);
-
-console.log("Status do AutoLogin:", autoLoginResponse.status);
-console.log("Cookies guardados:", [...cookies.keys()]);
-
-// Passo 3: descobrir o período letivo atual
-const contextoResponse = await fetch(`${BASE_URL}/TOTVSEducacional/Contexto`, {
-  headers: { Cookie: montarCookieHeader() },
-  signal: AbortSignal.timeout(TIMEOUT),
-});
-
-const contextoBody = await contextoResponse.json();
-const contextos = contextoBody.data ?? [];
-
-console.log("Status do Contexto:", contextoResponse.status);
-console.log(
-  "Períodos encontrados:",
-  contextos.map((item) => item.CODPERLET),
-);
-
-if (contextos.length === 0) {
-  console.error("Nenhum período encontrado. Mensagens:", contextoBody.messages);
-  process.exit(1);
+function exigirStatusOk(resposta) {
+  if (!resposta.ok) {
+    throw new FalhaMonitor(
+      "status HTTP inesperado",
+      `O portal respondeu com status ${resposta.status}.`,
+    );
+  }
 }
 
-const contextoAtual = [...contextos].sort(
-  (a, b) => new Date(b.DTINICIO) - new Date(a.DTINICIO),
-)[0];
+function lerJson(resposta) {
+  try {
+    return JSON.parse(resposta.texto);
+  } catch {
+    const pareceHtml = resposta.texto.trimStart().startsWith("<");
+    throw new FalhaMonitor(
+      "resposta não é JSON",
+      pareceHtml
+        ? "O portal devolveu uma página HTML em vez de dados."
+        : `O portal devolveu ${resposta.texto.length} caracteres que não são JSON.`,
+    );
+  }
+}
 
-console.log("Período escolhido:", contextoAtual.CODPERLET);
+function exigirCookie(nome) {
+  if (!cookies.has(nome)) {
+    throw new FalhaMonitor(
+      "formato inesperado",
+      `O portal não criou o cookie ${nome}.`,
+    );
+  }
+}
 
-// Passo 4: avisar ao portal qual período usar
-const selecaoResponse = await fetch(
-  `${BASE_URL}/TOTVSEducacional/Contexto/Selecao`,
-  {
+function resumirMensagensDoPortal(mensagens) {
+  if (!Array.isArray(mensagens) || mensagens.length === 0) return "";
+
+  return mensagens
+    .map((item) =>
+      typeof item === "string"
+        ? item
+        : (item?.detail ?? item?.message ?? item?.Message ?? JSON.stringify(item)),
+    )
+    // O portal manda textos longos; a primeira linha já diz o motivo.
+    .map((texto) => String(texto).split(/\r?\n/)[0].trim())
+    .join(" | ")
+    .slice(0, 300);
+}
+
+// ---------- Etapas do portal ----------
+
+async function fazerLogin() {
+  etapaAtual = "1. Login";
+
+  const resposta = await requisitar("/TOTVSEducacional/Login", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Cookie: montarCookieHeader(),
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      CodColigada: contextoAtual.CODCOLIGADA,
-      CodFilial: contextoAtual.CODFILIAL,
-      CodTipoCurso: contextoAtual.CODTIPOCURSO,
-      IdContextoAluno: contextoAtual.IDCONTEXTOALUNO,
-      IdHabilitacaoFilial: contextoAtual.IDHABILITACAOFILIAL,
-      IdPerlet: contextoAtual.IDPERLET,
-      RA: contextoAtual.RA,
-      AcessoDadosAcademicos: contextoAtual.ACESSODADOSACADEMICOS === "S",
-      AcessoDadosFinanceiros: contextoAtual.ACESSODADOSFINANCEIROS === "S",
+      user: process.env.PORTAL_USER,
+      password: process.env.PORTAL_PASSWORD,
+      alias: "CorporeRM",
     }),
-    signal: AbortSignal.timeout(TIMEOUT),
-  },
-);
+  });
 
-guardarCookies(selecaoResponse);
+  console.log("Status do login:", resposta.status);
 
-console.log("Status da Seleção:", selecaoResponse.status);
-console.log(
-  "Tamanho do cookie de contexto:",
-  cookies.get("EduContextoAlunoResponsavelAPI")?.length,
-);
+  // Erro 5xx é problema do servidor, não da senha.
+  if (resposta.status >= 500) exigirStatusOk(resposta);
 
-// Passo 5: buscar as notas
-const notasResponse = await fetch(`${BASE_URL}/TOTVSEducacional/NotaEtapa`, {
-  headers: { Cookie: montarCookieHeader() },
-  signal: AbortSignal.timeout(TIMEOUT),
-});
+  const corpo = lerJson(resposta);
+  const valor = corpo?.data?.value;
 
-const notasTexto = await notasResponse.text();
+  if (typeof valor !== "string" || valor === "") {
+    const doPortal = resumirMensagensDoPortal(corpo?.messages);
+    throw new FalhaMonitor(
+      "login recusado",
+      `O portal não devolveu o token de acesso (status ${resposta.status}).` +
+        (doPortal ? ` Mensagem do portal: ${doPortal}` : ""),
+    );
+  }
 
-console.log("Status das notas:", notasResponse.status);
-console.log("Tamanho da resposta:", notasTexto.length);
+  exigirStatusOk(resposta);
+  token = valor;
+}
+
+async function entrarNoPortal() {
+  etapaAtual = "2. Entrada no portal (AutoLogin)";
+
+  // O token já vem codificado para URL: não usar encodeURIComponent.
+  const resposta = await requisitar(`/user/AutoLoginPortal?key=${token}`);
+
+  console.log("Status do AutoLogin:", resposta.status);
+  exigirStatusOk(resposta);
+  exigirCookie(".ASPXAUTH");
+}
+
+const CAMPOS_DO_PERIODO = [
+  "CODCOLIGADA",
+  "CODFILIAL",
+  "CODTIPOCURSO",
+  "IDCONTEXTOALUNO",
+  "IDHABILITACAOFILIAL",
+  "IDPERLET",
+  "RA",
+];
+
+async function escolherPeriodo() {
+  etapaAtual = "3. Lista de períodos (Contexto)";
+
+  const resposta = await requisitar("/TOTVSEducacional/Contexto");
+  console.log("Status do Contexto:", resposta.status);
+  exigirStatusOk(resposta);
+
+  const corpo = lerJson(resposta);
+  const contextos = corpo?.data;
+
+  if (!Array.isArray(contextos)) {
+    throw new FalhaMonitor(
+      "formato inesperado",
+      "A lista de períodos não veio no formato esperado (data não é uma lista).",
+    );
+  }
+
+  if (contextos.length === 0) {
+    const doPortal = resumirMensagensDoPortal(corpo?.messages);
+    throw new FalhaMonitor(
+      "sem períodos",
+      "O portal não devolveu nenhum período letivo." +
+        (doPortal ? ` Mensagem do portal: ${doPortal}` : ""),
+    );
+  }
+
+  const comData = contextos.filter(
+    (item) => !Number.isNaN(new Date(item?.DTINICIO).getTime()),
+  );
+
+  if (comData.length === 0) {
+    throw new FalhaMonitor(
+      "formato inesperado",
+      "Nenhum período tem data de início (DTINICIO) válida.",
+    );
+  }
+
+  const atual = comData.sort(
+    (a, b) => new Date(b.DTINICIO) - new Date(a.DTINICIO),
+  )[0];
+
+  const faltando = CAMPOS_DO_PERIODO.filter((campo) => !(campo in atual));
+
+  if (faltando.length > 0) {
+    throw new FalhaMonitor(
+      "formato inesperado",
+      `O período escolhido não tem os campos: ${faltando.join(", ")}.`,
+    );
+  }
+
+  console.log("Período escolhido:", atual.CODPERLET);
+  return atual;
+}
+
+async function selecionarPeriodo(periodo) {
+  etapaAtual = "4. Seleção do período";
+
+  const resposta = await requisitar("/TOTVSEducacional/Contexto/Selecao", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      CodColigada: periodo.CODCOLIGADA,
+      CodFilial: periodo.CODFILIAL,
+      CodTipoCurso: periodo.CODTIPOCURSO,
+      IdContextoAluno: periodo.IDCONTEXTOALUNO,
+      IdHabilitacaoFilial: periodo.IDHABILITACAOFILIAL,
+      IdPerlet: periodo.IDPERLET,
+      RA: periodo.RA,
+      AcessoDadosAcademicos: periodo.ACESSODADOSACADEMICOS === "S",
+      AcessoDadosFinanceiros: periodo.ACESSODADOSFINANCEIROS === "S",
+    }),
+  });
+
+  console.log("Status da Seleção:", resposta.status);
+  exigirStatusOk(resposta);
+  exigirCookie("EduContextoAlunoResponsavelAPI");
+}
+
+async function buscarNotas() {
+  etapaAtual = "5. Busca das notas";
+
+  const resposta = await requisitar("/TOTVSEducacional/NotaEtapa");
+  console.log("Status das notas:", resposta.status);
+  exigirStatusOk(resposta);
+
+  const itens = lerJson(resposta)?.data?.Notas;
+
+  if (!Array.isArray(itens)) {
+    throw new FalhaMonitor(
+      "formato inesperado",
+      "As notas não vieram no formato esperado (data.Notas não é uma lista).",
+    );
+  }
+
+  if (itens.length === 0) {
+    throw new FalhaMonitor("sem notas", "O portal não devolveu nenhuma disciplina.");
+  }
+
+  const invalido = itens.some(
+    (item) => item?.IDTURMADISC === undefined || typeof item?.DISCIPLINA !== "string",
+  );
+
+  if (invalido) {
+    throw new FalhaMonitor(
+      "formato inesperado",
+      "Alguma disciplina veio sem IDTURMADISC ou sem DISCIPLINA.",
+    );
+  }
+
+  const notas = extrairNotas(itens);
+  const totalColunas = Object.values(notas).reduce(
+    (soma, { avaliacoes }) => soma + Object.keys(avaliacoes).length,
+    0,
+  );
+
+  if (totalColunas === 0) {
+    throw new FalhaMonitor(
+      "formato inesperado",
+      'Nenhuma coluna de avaliação (no formato "1 - Nome") foi encontrada.',
+    );
+  }
+
+  console.log("Disciplinas encontradas:", itens.length);
+  return notas;
+}
+
+// ---------- Notas e estado ----------
 
 function limparNota(valor) {
   return String(valor ?? "")
@@ -157,8 +373,18 @@ function extrairNotas(itens) {
 }
 
 function lerEstadoAnterior() {
+  etapaAtual = "6. Leitura do estado.json";
+
   if (!existsSync(ARQUIVO_ESTADO)) return null;
-  return JSON.parse(readFileSync(ARQUIVO_ESTADO, "utf8"));
+
+  try {
+    return JSON.parse(readFileSync(ARQUIVO_ESTADO, "utf8"));
+  } catch {
+    throw new FalhaMonitor(
+      "estado.json ilegível",
+      "O arquivo estado.json existe mas não pôde ser lido como JSON.",
+    );
+  }
 }
 
 function compararNotas(anteriores, atuais) {
@@ -166,7 +392,7 @@ function compararNotas(anteriores, atuais) {
 
   for (const [id, atual] of Object.entries(atuais)) {
     for (const [coluna, nota] of Object.entries(atual.avaliacoes)) {
-      const notaAnterior = anteriores[id]?.avaliacoes[coluna];
+      const notaAnterior = anteriores[id]?.avaliacoes?.[coluna];
 
       if (notaAnterior !== nota) {
         mudancas.push({
@@ -210,56 +436,190 @@ function montarMensagens(mudancas) {
   return mensagens;
 }
 
+// ---------- Discord ----------
+
 async function enviarDiscord(texto) {
   const url = process.env.DISCORD_WEBHOOK_URL;
 
   if (!url) {
-    throw new Error("DISCORD_WEBHOOK_URL não definida no .env");
+    throw new FalhaDiscord("DISCORD_WEBHOOK_URL não definida no .env");
   }
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      content: texto,
-      allowed_mentions: { parse: [] },
-    }),
-    signal: AbortSignal.timeout(TIMEOUT),
-  });
+  let response;
+
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        content: texto,
+        allowed_mentions: { parse: [] },
+      }),
+      signal: AbortSignal.timeout(TIMEOUT),
+    });
+  } catch (erro) {
+    const motivo =
+      erro.name === "TimeoutError" ? "tempo esgotado" : (erro.cause?.code ?? erro.message);
+    throw new FalhaDiscord(`Não foi possível falar com o Discord (${motivo}).`);
+  }
 
   if (!response.ok) {
-    throw new Error(`O Discord recusou a mensagem. Status: ${response.status}`);
+    throw new FalhaDiscord(`O Discord recusou a mensagem. Status: ${response.status}`);
   }
 }
 
-if (!notasResponse.ok) {
-  console.error("Erro ao buscar notas. Status:", notasResponse.status);
-  process.exit(1);
+// ---------- Controle de avisos de falha (falha.json) ----------
+
+function formatarData(iso) {
+  return new Date(iso).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
 }
 
-const itens = JSON.parse(notasTexto).data?.Notas ?? [];
+function lerFalhaAnterior() {
+  if (!existsSync(ARQUIVO_FALHA)) return null;
 
-if (itens.length === 0) {
-  console.error("O portal não devolveu notas. Estado anterior mantido.");
-  process.exit(1);
+  try {
+    return JSON.parse(readFileSync(ARQUIVO_FALHA, "utf8"));
+  } catch {
+    return null;
+  }
 }
 
-const notasAtuais = extrairNotas(itens);
-const notasAnteriores = lerEstadoAnterior();
+function montarAvisoFalha(falha) {
+  const linhas = [
+    "⚠️ **Monitor de notas com problema**",
+    `**Etapa:** ${falha.etapa}`,
+    `**Problema:** ${falha.tipo}`,
+    `**Detalhe:** ${falha.detalhe}`,
+  ];
 
-if (notasAnteriores === null) {
-  console.log("Primeira execução: notas registradas, sem avisos.");
-} else {
-  const mudancas = compararNotas(notasAnteriores, notasAtuais);
-  console.log("Mudanças encontradas:", mudancas.length);
+  if (DICAS[falha.tipo]) linhas.push(`**Dica:** ${DICAS[falha.tipo]}`);
 
-  if (mudancas.length > 0) {
-    for (const mensagem of montarMensagens(mudancas)) {
-      await enviarDiscord(mensagem);
+  linhas.push(
+    `**Quando:** ${formatarData(falha.avisadaEm)}`,
+    "",
+    "_Não vou repetir este aviso enquanto o problema continuar. Aviso quando voltar a funcionar._",
+  );
+
+  return linhas.join("\n").slice(0, 1900);
+}
+
+async function tratarFalha(erro) {
+  if (erro instanceof FalhaDiscord) {
+    console.error("Falha ao enviar para o Discord:", ocultarSegredos(erro.message));
+    console.error("O estado.json não foi alterado.");
+    return;
+  }
+
+  const conhecido = erro instanceof FalhaMonitor;
+  const anterior = lerFalhaAnterior();
+  const agora = new Date().toISOString();
+
+  const falha = {
+    etapa: etapaAtual,
+    tipo: conhecido ? erro.tipo : "erro inesperado",
+    detalhe: ocultarSegredos(
+      conhecido ? erro.message : `${erro?.name ?? "Erro"}: ${erro?.message ?? erro}`,
+    ).slice(0, 500),
+    desde: anterior?.desde ?? agora,
+    avisadaEm: agora,
+  };
+
+  console.error(`Falha na etapa "${falha.etapa}" (${falha.tipo}): ${falha.detalhe}`);
+  console.error("O estado.json não foi alterado.");
+
+  if (anterior?.etapa === falha.etapa && anterior?.tipo === falha.tipo) {
+    console.error(
+      `Esta falha já foi avisada no Discord em ${formatarData(anterior.avisadaEm)}. Sem novo aviso.`,
+    );
+    return;
+  }
+
+  try {
+    await enviarDiscord(montarAvisoFalha(falha));
+    writeFileSync(ARQUIVO_FALHA, JSON.stringify(falha, null, 2));
+    console.error("Aviso de falha enviado para o Discord.");
+  } catch (erroDiscord) {
+    console.error(
+      "Não consegui avisar a falha no Discord:",
+      ocultarSegredos(erroDiscord.message),
+    );
+  }
+}
+
+async function avisarRecuperacao() {
+  if (!existsSync(ARQUIVO_FALHA)) return;
+
+  const anterior = lerFalhaAnterior();
+
+  if (anterior) {
+    try {
+      await enviarDiscord(
+        [
+          "✅ **Monitor de notas voltou a funcionar**",
+          `O problema "${anterior.tipo}" na etapa "${anterior.etapa}" foi resolvido.`,
+          `Estava com falha desde ${formatarData(anterior.desde)}.`,
+        ].join("\n"),
+      );
+      console.log("Aviso de recuperação enviado para o Discord.");
+    } catch (erro) {
+      // Mantém o falha.json para tentar avisar de novo na próxima execução.
+      console.error(
+        "Não consegui avisar a recuperação no Discord:",
+        ocultarSegredos(erro.message),
+      );
+      process.exitCode = 1;
+      return;
     }
-
-    console.log("Aviso enviado para o Discord.");
   }
+
+  rmSync(ARQUIVO_FALHA, { force: true });
 }
 
-writeFileSync(ARQUIVO_ESTADO, JSON.stringify(notasAtuais, null, 2));
+// ---------- Execução principal ----------
+
+async function executar() {
+  const faltando = ["PORTAL_USER", "PORTAL_PASSWORD"].filter(
+    (nome) => !process.env[nome],
+  );
+
+  if (faltando.length > 0) {
+    throw new FalhaMonitor(
+      "configuração incompleta",
+      `Variáveis não definidas: ${faltando.join(", ")}.`,
+    );
+  }
+
+  await fazerLogin();
+  await entrarNoPortal();
+  const periodo = await escolherPeriodo();
+  await selecionarPeriodo(periodo);
+  const notasAtuais = await buscarNotas();
+  const notasAnteriores = lerEstadoAnterior();
+
+  if (notasAnteriores === null) {
+    console.log("Primeira execução: notas registradas, sem avisos.");
+  } else {
+    etapaAtual = "7. Envio das notas para o Discord";
+    const mudancas = compararNotas(notasAnteriores, notasAtuais);
+    console.log("Mudanças encontradas:", mudancas.length);
+
+    if (mudancas.length > 0) {
+      for (const mensagem of montarMensagens(mudancas)) {
+        await enviarDiscord(mensagem);
+      }
+
+      console.log("Aviso enviado para o Discord.");
+    }
+  }
+
+  etapaAtual = "8. Gravação do estado.json";
+  writeFileSync(ARQUIVO_ESTADO, JSON.stringify(notasAtuais, null, 2));
+}
+
+try {
+  await executar();
+  await avisarRecuperacao();
+} catch (erro) {
+  await tratarFalha(erro);
+  process.exitCode = 1;
+}
