@@ -1,0 +1,26 @@
+# Testa se o portal aceita acesso de servidores fora do Brasil.
+# Só abre a página inicial: não usa usuário, senha nem webhook.
+# Rodar manualmente em Actions > "Teste de acesso ao portal" > Run workflow.
+name: Teste de acesso ao portal
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  testar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: País do servidor do GitHub
+        run: curl -s --max-time 10 https://ipinfo.io/country || echo "desconhecido"
+
+      - name: Abrir a página inicial do portal (3 tentativas)
+        run: |
+          for i in 1 2 3; do
+            curl -s -o /dev/null --max-time 20 \
+              -w "tentativa $i -> status: %{http_code} | tempo: %{time_total}s\n" \
+              https://portalacademico.ubec.edu.br/FrameHTML/web/app/edu/PortalEducacional/ || true
+            sleep 5
+          done
