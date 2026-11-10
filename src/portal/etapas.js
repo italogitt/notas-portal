@@ -69,6 +69,21 @@ const CAMPOS_DO_PERIODO = [
   "RA",
 ];
 
+// Escolhe o período mais recente que já começou. Na rematrícula, o portal
+// pode listar o próximo semestre antes de ele começar; sem esse filtro, o
+// monitor passaria a olhar um semestre ainda sem notas. Se nenhum período
+// tiver começado, usa o mais recente da lista.
+export function periodoMaisRecenteIniciado(periodos, agora = new Date()) {
+  const maisRecentePrimeiro = [...periodos].sort(
+    (a, b) => new Date(b.DTINICIO) - new Date(a.DTINICIO),
+  );
+
+  return (
+    maisRecentePrimeiro.find((item) => new Date(item.DTINICIO) <= agora) ??
+    maisRecentePrimeiro[0]
+  );
+}
+
 export async function escolherPeriodo() {
   const resposta = await requisitar("/TOTVSEducacional/Contexto");
   console.log("Status do Contexto:", resposta.status);
@@ -104,9 +119,7 @@ export async function escolherPeriodo() {
     );
   }
 
-  const atual = comData.sort(
-    (a, b) => new Date(b.DTINICIO) - new Date(a.DTINICIO),
-  )[0];
+  const atual = periodoMaisRecenteIniciado(comData);
 
   const faltando = CAMPOS_DO_PERIODO.filter((campo) => !(campo in atual));
 
