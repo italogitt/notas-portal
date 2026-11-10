@@ -1,0 +1,69 @@
+# Roda o monitor de notas no GitHub Actions.
+#
+# - Credenciais: secrets PORTAL_USER, PORTAL_PASSWORD e DISCORD_WEBHOOK_URL
+#   (Settings > Secrets and variables > Actions).
+# - Estado: estado.json e falha.json ficam na branch "estado", separada do
+#   código. Cada mudança vira um commit lá, o que também serve de histórico.
+# - Falhas: o próprio monitor avisa no Discord (uma vez, até voltar ao normal),
+#   então o passo do monitor não marca a execução como falha no GitHub, para
+#   não gerar um e-mail a cada 30 minutos durante uma instabilidade.
+name: Monitor de notas
+
+on:
+  schedule:
+    # A cada 30 min, das 6h às 23h30 no horário de Brasília (UTC-3).
+    # O cron do GitHub usa UTC e pode atrasar alguns minutos.
+    - cron: "*/30 0-2,9-23 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: monitor-notas
+  cancel-in-progress: false
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Baixar o estado salvo
+        uses: actions/checkout@v4
+        with:
+          ref: estado
+          path: dados
+
+      - name: Instalar o Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verificar notas
+        continue-on-error: true
+        env:
+          PORTAL_USER: ${{ secrets.PORTAL_USER }}
+          PORTAL_PASSWORD: ${{ secrets.PORTAL_PASSWORD }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          PASTA_DADOS: ${{ github.workspace }}/dados
+        run: node main.js
+
+      - name: Salvar o estado
+        if: always()
+        working-directory: dados
+        run: |
+          git add -A .
+          if git diff --cached --quiet; then
+            echo "Estado sem mudanças."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Atualiza estado do monitor"
+          git push -q
+          echo "Estado salvo na branch estado."
