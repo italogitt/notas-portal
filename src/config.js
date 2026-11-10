@@ -10,4 +10,5 @@ export const PASTA_DADOS =
   process.env.PASTA_DADOS ?? join(import.meta.dirname, "..");
 export const ARQUIVO_ESTADO = join(PASTA_DADOS, "estado.json");
 export const ARQUIVO_FALHA = join(PASTA_DADOS, "falha.json");
+export const ARQUIVO_VIDA = join(PASTA_DADOS, "vida.json");
 export const TIMEOUT = 15000;

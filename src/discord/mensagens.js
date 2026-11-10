@@ -46,13 +46,36 @@ export function montarMensagens(mudancas, notasAtuais) {
     }
   }
 
-  const linhasPainel = ["**Notas atuais**"];
+  return [
+    ...dividirMensagens(linhasMudancas),
+    ...dividirMensagens(linhasDoPainel(notasAtuais)),
+  ];
+}
+
+function linhasDoPainel(notasAtuais) {
+  const linhas = ["**Notas atuais**"];
 
   for (const item of Object.values(notasAtuais)) {
-    linhasPainel.push("", ...linhasDaDisciplina(item));
+    linhas.push("", ...linhasDaDisciplina(item));
   }
 
-  return [...dividirMensagens(linhasMudancas), ...dividirMensagens(linhasPainel)];
+  return linhas;
+}
+
+// ---------- Sinal de vida semanal ----------
+
+export function montarSinalDeVida(vida, notasAtuais) {
+  const novidade = vida.ultimaMudanca
+    ? `última nota nova em ${formatarData(vida.ultimaMudanca)}`
+    : `nenhuma nota nova desde ${formatarData(vida.desde)}`;
+
+  return dividirMensagens([
+    "**Monitor ativo** · resumo semanal",
+    `-# Tudo funcionando · ${novidade}`,
+    "-# Se este resumo não chegar numa segunda-feira, confira a aba Actions do GitHub.",
+    "",
+    ...linhasDoPainel(notasAtuais),
+  ]);
 }
 
 // O Discord aceita até 2000 caracteres por mensagem

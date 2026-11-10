@@ -4,6 +4,7 @@ import {
   montarAvisoFalha,
   montarAvisoRecuperacao,
   montarMensagens,
+  montarSinalDeVida,
 } from "./src/discord/mensagens.js";
 import { FalhaDiscord, FalhaMonitor } from "./src/erros.js";
 import {
@@ -23,6 +24,12 @@ import {
   selecionarPeriodo,
 } from "./src/portal/etapas.js";
 import { ocultarSegredos } from "./src/segredos.js";
+import {
+  deveEnviarSinalDeVida,
+  diaEmBrasilia,
+  gravarVida,
+  lerVida,
+} from "./src/sinalDeVida.js";
 
 // ---------- Controle de avisos de falha ----------
 
@@ -92,6 +99,37 @@ async function avisarRecuperacao() {
   removerFalha();
 }
 
+// ---------- Sinal de vida semanal ----------
+
+// Nunca derruba o monitor: se algo der errado aqui, só registra no terminal.
+async function cuidarDoSinalDeVida({ notasAtuais, houveMudanca }) {
+  try {
+    const agora = new Date();
+    const vida = lerVida();
+
+    vida.desde ??= agora.toISOString();
+    if (houveMudanca) vida.ultimaMudanca = agora.toISOString();
+
+    if (deveEnviarSinalDeVida(vida, agora)) {
+      try {
+        for (const mensagem of montarSinalDeVida(vida, notasAtuais)) {
+          await enviarDiscord(mensagem);
+        }
+
+        vida.ultimoSinal = diaEmBrasilia(agora);
+        console.log("Sinal de vida enviado para o Discord.");
+      } catch (erro) {
+        // Sem ultimoSinal, a próxima execução tenta de novo.
+        console.error("Não consegui enviar o sinal de vida:", ocultarSegredos(erro.message));
+      }
+    }
+
+    gravarVida(vida);
+  } catch (erro) {
+    console.error("Erro no sinal de vida:", ocultarSegredos(erro?.message ?? erro));
+  }
+}
+
 // ---------- Execução principal ----------
 
 // Executa uma etapa e, se ela falhar, anota no erro onde foi.
@@ -124,6 +162,7 @@ async function executar() {
   await etapa("4. Seleção do período", () => selecionarPeriodo(periodo));
   const notasAtuais = await etapa("5. Busca das notas", buscarNotas);
   const notasAnteriores = await etapa("6. Leitura do estado.json", lerEstadoAnterior);
+  let houveMudanca = false;
 
   if (notasAnteriores === null) {
     console.log("Primeira execução: notas registradas, sem avisos.");
@@ -131,6 +170,7 @@ async function executar() {
     await etapa("7. Envio das notas para o Discord", async () => {
       const mudancas = compararNotas(notasAnteriores, notasAtuais);
       console.log("Mudanças encontradas:", mudancas.length);
+      houveMudanca = mudancas.length > 0;
 
       if (mudancas.length > 0) {
         for (const mensagem of montarMensagens(mudancas, notasAtuais)) {
@@ -143,11 +183,14 @@ async function executar() {
   }
 
   await etapa("8. Gravação do estado.json", () => gravarEstado(notasAtuais));
+
+  return { notasAtuais, houveMudanca };
 }
 
 try {
-  await executar();
+  const resultado = await executar();
   await avisarRecuperacao();
+  await cuidarDoSinalDeVida(resultado);
 } catch (erro) {
   await tratarFalha(erro);
   process.exitCode = 1;

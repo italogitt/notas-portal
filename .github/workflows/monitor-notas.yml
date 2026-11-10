@@ -2,8 +2,9 @@
 #
 # - Credenciais: secrets PORTAL_USER, PORTAL_PASSWORD e DISCORD_WEBHOOK_URL
 #   (Settings > Secrets and variables > Actions).
-# - Estado: estado.json e falha.json ficam na branch "estado", separada do
-#   código. Cada mudança vira um commit lá, o que também serve de histórico.
+# - Estado: estado.json, falha.json e vida.json (sinal de vida semanal) ficam
+#   na branch "estado", separada do código. Cada mudança vira um commit lá, o
+#   que também serve de histórico.
 # - Falhas: o próprio monitor avisa no Discord (uma vez, até voltar ao normal),
 #   então o passo do monitor não marca a execução como falha no GitHub, para
 #   não gerar um e-mail a cada 30 minutos durante uma instabilidade.
