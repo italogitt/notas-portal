@@ -1,7 +1,7 @@
 {
   "etapa": "1. Login",
-  "tipo": "portal fora do ar",
-  "detalhe": "Não foi possível conectar ao portal (UND_ERR_CONNECT_TIMEOUT).",
+  "tipo": "resposta não é JSON",
+  "detalhe": "O portal devolveu uma página HTML em vez de dados.",
   "desde": "2026-11-28T17:57:49.057Z",
-  "avisadaEm": "2026-11-28T23:31:44.822Z"
+  "avisadaEm": "2026-11-30T04:25:59.817Z"
 }
