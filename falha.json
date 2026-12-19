@@ -1,7 +1,7 @@
 {
   "etapa": "1. Login",
-  "tipo": "login recusado",
-  "detalhe": "O portal não devolveu o token de acesso (status 200). Mensagem do portal: Usuário ou Senha inválidos!",
+  "tipo": "resposta não é JSON",
+  "detalhe": "O portal devolveu uma página HTML em vez de dados.",
   "desde": "2026-11-28T17:57:49.057Z",
-  "avisadaEm": "2026-12-04T07:19:19.030Z"
+  "avisadaEm": "2026-12-19T21:59:32.991Z"
 }
